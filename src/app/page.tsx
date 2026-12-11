@@ -71,7 +71,7 @@ interface ServiceItem {
 
 interface CalendarEvent {
   id: string;
-  summary: string;
+  summary?: string;
   start: string;
   end: string;
 }
@@ -162,6 +162,60 @@ const renderDynamicIcon = (
   return <IconComponent className={className} />;
 };
 
+const toLocalDateStr = (date: Date): string => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+// Pada hari H, calon murid tidak bisa memasang jadwal mandiri walau slot masih kosong (wajib via WA)
+const isSameDayBookingBlocked = (date: Date): boolean => {
+  return toLocalDateStr(date) === toLocalDateStr(new Date());
+};
+
+const inferEventCategory = (
+  summary?: string,
+  fallback?: "online" | "offline",
+): "online" | "offline" | undefined => {
+  const normalized = (summary || "").toLowerCase();
+  if (normalized.includes("offline")) return "offline";
+  if (normalized.includes("online")) return "online";
+  return fallback;
+};
+
+// Jeda otomatis antar kelas: 30 menit untuk Online, 60 menit jika salah satu atau keduanya Offline
+const getBufferMinutesBetweenSessions = (
+  existingCategory?: "online" | "offline",
+  incomingCategory?: "online" | "offline",
+): number => {
+  if (existingCategory === "offline" || incomingCategory === "offline") {
+    return 60;
+  }
+  if (existingCategory === "online" && incomingCategory === "online") {
+    return 30;
+  }
+  return 60;
+};
+
+const getDurationMinutes = (duration?: string): number => {
+  if (!duration) return 60;
+  if (duration.includes("90") || duration.includes("1.5")) return 90;
+  return 60;
+};
+
+// Batas akhir kelas Online maksimal pukul 22:00 WIB (1320 menit sejak 00:00)
+const ONLINE_MAX_END_MINUTES = 22 * 60;
+
+const isExceedsOnlineEndLimit = (
+  startDate: Date,
+  durationMins: number,
+): boolean => {
+  const startMinutes = startDate.getHours() * 60 + startDate.getMinutes();
+  const endMinutes = startMinutes + durationMins;
+  return endMinutes > ONLINE_MAX_END_MINUTES;
+};
+
 export default function Home() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAuthChecking, setIsAuthChecking] = useState(true);
@@ -177,6 +231,7 @@ export default function Home() {
   const [inputTime, setInputTime] = useState("");
   const [isChecking, setIsChecking] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [isSameDayNotice, setIsSameDayNotice] = useState(false);
   const [readyWaUrl, setReadyWaUrl] = useState<string | null>(null);
 
   const [allServices, setAllServices] = useState<ServiceItem[]>([]);
@@ -184,6 +239,7 @@ export default function Home() {
   const [reqServiceId, setReqServiceId] = useState("");
   const [reqTime, setReqTime] = useState("");
   const [reqErrorMessage, setReqErrorMessage] = useState("");
+  const [isReqSameDayNotice, setIsReqSameDayNotice] = useState(false);
   const [isReqChecking, setIsReqChecking] = useState(false);
   const [readyCalendarWaUrl, setReadyCalendarWaUrl] = useState<string | null>(
     null,
@@ -225,6 +281,23 @@ export default function Home() {
     { name: "Kids & Fun Learning", percentage: 89 },
   ];
 
+  const buildSameDayWaUrl = (
+    dateStr: string,
+    timeStr?: string,
+    serviceName?: string,
+    modeLabel?: string,
+  ) => {
+    const parts = [
+      `Halo Miss Ken! 👋 Aku ingin konsultasi & pasang jadwal untuk hari ini (${dateStr}) via WhatsApp`,
+      serviceName
+        ? `untuk kelas ${modeLabel ? `${modeLabel} ` : ""}*${serviceName}*`
+        : "",
+      timeStr ? `pukul ${timeStr} WIB` : "",
+    ].filter(Boolean);
+    const text = `${parts.join(" ")}. Apakah bisa dibantu ya, Miss?`;
+    return `https://wa.me/${phoneNumber}?text=${encodeURIComponent(text)}`;
+  };
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
@@ -233,20 +306,17 @@ export default function Home() {
     return () => unsubscribe();
   }, []);
 
+  // Sabtu (day === 6) default libur (0 sesi), namun tetap bisa dibuka manual via date_overrides (isHoliday: false)
   const getMaxSessionsForDate = (date: Date): number => {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const dayNum = String(date.getDate()).padStart(2, "0");
-    const dateStr = `${year}-${month}-${dayNum}`;
+    const dateStr = toLocalDateStr(date);
+    const day = date.getDay();
 
     const override = dateOverridesMap[dateStr];
     if (override !== undefined) {
       if (override.isHoliday) return 0;
-      // Jika override ada tapi bukan hari libur, jangan hardcode return 4,
-      // melainkan lanjutkan ke switch-case di bawah sesuai hari.
+      if (day === 6) return 3;
     }
 
-    const day = date.getDay();
     switch (day) {
       case 1: // Senin
         return 5;
@@ -258,8 +328,8 @@ export default function Home() {
         return 3;
       case 5: // Jumat
         return 5;
-      case 6: // Sabtu
-        return 3;
+      case 6: // Sabtu (default libur)
+        return 0;
       case 0: // Minggu
         return 3;
       default:
@@ -418,6 +488,7 @@ export default function Home() {
     setInputDate("");
     setInputTime("");
     setErrorMessage("");
+    setIsSameDayNotice(false);
     setReadyWaUrl(null);
   };
 
@@ -427,6 +498,7 @@ export default function Home() {
   ) => {
     e.preventDefault();
     setErrorMessage("");
+    setIsSameDayNotice(false);
     setIsChecking(true);
     setReadyWaUrl(null);
 
@@ -434,6 +506,20 @@ export default function Home() {
       const [year, month, day] = inputDate.split("-").map(Number);
       const [hours, minutes] = inputTime.split(":").map(Number);
       const reqStart = new Date(year, month - 1, day, hours, minutes, 0);
+
+      // Blokir pemasangan jadwal mandiri di hari H walau slot masih kosong
+      if (isSameDayBookingBlocked(reqStart)) {
+        const modeKelas = activeTab === "online" ? "Online" : "Offline";
+        setIsSameDayNotice(true);
+        setErrorMessage(
+          "Pemasangan jadwal mandiri pada hari H tidak tersedia meskipun masih ada slot kosong. Silakan konsultasi & daftar langsung via WhatsApp.",
+        );
+        setReadyWaUrl(
+          buildSameDayWaUrl(inputDate, inputTime, srv.name, modeKelas),
+        );
+        setIsChecking(false);
+        return;
+      }
 
       const now = new Date();
       if (reqStart < now) {
@@ -444,8 +530,9 @@ export default function Home() {
         return;
       }
 
-      // Validasi jam operasional berdasarkan kategori (Online vs Offline)
+      const durationMins = getDurationMinutes(srv.duration);
       const isOffline = srv.category === "offline";
+
       if (isOffline) {
         if (hours < 11 || hours > 16) {
           setErrorMessage(
@@ -455,9 +542,13 @@ export default function Home() {
           return;
         }
       } else {
-        if (hours < 9 || hours >= 21) {
+        if (
+          hours < 9 ||
+          hours >= 21 ||
+          isExceedsOnlineEndLimit(reqStart, durationMins)
+        ) {
           setErrorMessage(
-            "Jam operasional kelas online adalah pukul 09.00 hingga 21.00 WIB.",
+            "Jam operasional kelas online mulai pukul 09.00 WIB dan kelas maksimal selesai pukul 22.00 WIB.",
           );
           setIsChecking(false);
           return;
@@ -499,17 +590,15 @@ export default function Home() {
         return;
       }
 
-      const scheduleList = result.data;
-      const selectedDayEvents = scheduleList.filter(
-        (event: { start: string }) => {
-          const evDate = new Date(event.start);
-          return (
-            evDate.getFullYear() === year &&
-            evDate.getMonth() === month - 1 &&
-            evDate.getDate() === day
-          );
-        },
-      );
+      const scheduleList: CalendarEvent[] = result.data;
+      const selectedDayEvents = scheduleList.filter((event) => {
+        const evDate = new Date(event.start);
+        return (
+          evDate.getFullYear() === year &&
+          evDate.getMonth() === month - 1 &&
+          evDate.getDate() === day
+        );
+      });
 
       if (selectedDayEvents.length >= maxSessions) {
         setErrorMessage(
@@ -519,26 +608,33 @@ export default function Home() {
         return;
       }
 
-      let durationMins = 60;
-      if (srv.duration.includes("90") || srv.duration.includes("1.5")) {
-        durationMins = 90;
-      }
-
       const reqEnd = new Date(reqStart.getTime() + durationMins * 60000);
+      const incomingCategory: "online" | "offline" = isOffline
+        ? "offline"
+        : "online";
 
-      const hasConflict = scheduleList.some(
-        (event: { start: string; end: string }) => {
-          const eventStart = new Date(event.start);
-          const eventEnd = new Date(event.end);
-          const bufferedEventEnd = new Date(eventEnd.getTime() + 60 * 60000);
+      const hasConflict = scheduleList.some((event) => {
+        const eventStart = new Date(event.start);
+        const eventEnd = new Date(event.end);
+        const existingCategory = inferEventCategory(event.summary);
+        const bufferMins = getBufferMinutesBetweenSessions(
+          existingCategory,
+          incomingCategory,
+        );
+        const bufferedEventEnd = new Date(
+          eventEnd.getTime() + bufferMins * 60000,
+        );
 
-          return reqStart < bufferedEventEnd && reqEnd > eventStart;
-        },
-      );
+        return reqStart < bufferedEventEnd && reqEnd > eventStart;
+      });
 
       if (hasConflict) {
+        const bufferLabel =
+          incomingCategory === "offline"
+            ? "60 menit untuk kelas offline"
+            : "30 menit untuk kelas online (atau 60 menit jika terkait kelas offline)";
         setErrorMessage(
-          "Waduh, jam tersebut bentrok atau berada di jam istirahat pengajar (wajib jeda 1 jam setelah kelas selesai). Cek kalender di bawah ya!",
+          `Waduh, jam tersebut bentrok atau berada di masa jeda antar kelas (wajib jeda ${bufferLabel} setelah kelas selesai). Cek kalender di bawah ya!`,
         );
         setIsChecking(false);
         return;
@@ -575,6 +671,7 @@ export default function Home() {
       return;
     }
     setReqErrorMessage("");
+    setIsReqSameDayNotice(false);
     setIsReqChecking(true);
     setReadyCalendarWaUrl(null);
 
@@ -584,6 +681,26 @@ export default function Home() {
       const day = selectedDate.getDate();
       const [hours, minutes] = reqTime.split(":").map(Number);
       const reqStart = new Date(year, month, day, hours, minutes, 0);
+      const srv = allServices.find((s) => s.id === reqServiceId);
+
+      // Blokir pemasangan jadwal mandiri di hari H walau slot masih kosong
+      if (isSameDayBookingBlocked(reqStart)) {
+        const modeKelas = srv?.category === "offline" ? "Offline" : "Online";
+        setIsReqSameDayNotice(true);
+        setReqErrorMessage(
+          "Pemasangan jadwal mandiri pada hari H tidak tersedia meskipun masih ada slot kosong. Silakan konsultasi & daftar langsung via WhatsApp.",
+        );
+        setReadyCalendarWaUrl(
+          buildSameDayWaUrl(
+            toLocalDateStr(reqStart),
+            reqTime,
+            srv?.name || "Kelas Bahasa Inggris",
+            modeKelas,
+          ),
+        );
+        setIsReqChecking(false);
+        return;
+      }
 
       const now = new Date();
       if (reqStart < now) {
@@ -594,10 +711,9 @@ export default function Home() {
         return;
       }
 
-      const srv = allServices.find((s) => s.id === reqServiceId);
+      const durationMins = getDurationMinutes(srv?.duration);
       const isOffline = srv?.category === "offline";
 
-      // Validasi jam operasional berdasarkan kategori (Online vs Offline)
       if (isOffline) {
         if (hours < 11 || hours > 16) {
           setReqErrorMessage(
@@ -607,9 +723,13 @@ export default function Home() {
           return;
         }
       } else {
-        if (hours < 9 || hours >= 21) {
+        if (
+          hours < 9 ||
+          hours >= 21 ||
+          isExceedsOnlineEndLimit(reqStart, durationMins)
+        ) {
           setReqErrorMessage(
-            "Jam operasional kelas online adalah pukul 09.00 hingga 21.00 WIB.",
+            "Jam operasional kelas online mulai pukul 09.00 WIB dan kelas maksimal selesai pukul 22.00 WIB.",
           );
           setIsReqChecking(false);
           return;
@@ -642,17 +762,15 @@ export default function Home() {
         return;
       }
 
-      const scheduleList = result.data;
-      const selectedDayEvents = scheduleList.filter(
-        (event: { start: string }) => {
-          const evDate = new Date(event.start);
-          return (
-            evDate.getFullYear() === year &&
-            evDate.getMonth() === month &&
-            evDate.getDate() === day
-          );
-        },
-      );
+      const scheduleList: CalendarEvent[] = result.data;
+      const selectedDayEvents = scheduleList.filter((event) => {
+        const evDate = new Date(event.start);
+        return (
+          evDate.getFullYear() === year &&
+          evDate.getMonth() === month &&
+          evDate.getDate() === day
+        );
+      });
 
       if (selectedDayEvents.length >= maxSessions) {
         setReqErrorMessage(
@@ -662,27 +780,33 @@ export default function Home() {
         return;
       }
 
-      let durationMins = 60;
-      if (
-        srv &&
-        (srv.duration.includes("90") || srv.duration.includes("1.5"))
-      ) {
-        durationMins = 90;
-      }
-
       const reqEnd = new Date(reqStart.getTime() + durationMins * 60000);
-      const hasConflict = scheduleList.some(
-        (event: { start: string; end: string }) => {
-          const eventStart = new Date(event.start);
-          const eventEnd = new Date(event.end);
-          const bufferedEventEnd = new Date(eventEnd.getTime() + 60 * 60000);
-          return reqStart < bufferedEventEnd && reqEnd > eventStart;
-        },
-      );
+      const incomingCategory: "online" | "offline" = isOffline
+        ? "offline"
+        : "online";
+
+      const hasConflict = scheduleList.some((event) => {
+        const eventStart = new Date(event.start);
+        const eventEnd = new Date(event.end);
+        const existingCategory = inferEventCategory(event.summary);
+        const bufferMins = getBufferMinutesBetweenSessions(
+          existingCategory,
+          incomingCategory,
+        );
+        const bufferedEventEnd = new Date(
+          eventEnd.getTime() + bufferMins * 60000,
+        );
+
+        return reqStart < bufferedEventEnd && reqEnd > eventStart;
+      });
 
       if (hasConflict) {
+        const bufferLabel =
+          incomingCategory === "offline"
+            ? "60 menit untuk kelas offline"
+            : "30 menit untuk kelas online (atau 60 menit jika terkait kelas offline)";
         setReqErrorMessage(
-          "Waduh, jam tersebut bentrok atau berada di jam istirahat pengajar (wajib jeda 1 jam setelah kelas selesai).",
+          `Waduh, jam tersebut bentrok atau berada di masa jeda antar kelas (wajib jeda ${bufferLabel} setelah kelas selesai).`,
         );
         setIsReqChecking(false);
         return;
@@ -754,10 +878,11 @@ export default function Home() {
     selectedDayMaxSessions > 0 &&
     selectedDateEvents.length >= selectedDayMaxSessions;
   const isSelectedDateHoliday = selectedDayMaxSessions === 0;
+  const isSelectedDateSameDay = selectedDate
+    ? isSameDayBookingBlocked(selectedDate)
+    : false;
 
-  const selectedDateStr = selectedDate
-    ? `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, "0")}-${String(selectedDate.getDate()).padStart(2, "0")}`
-    : "";
+  const selectedDateStr = selectedDate ? toLocalDateStr(selectedDate) : "";
   const selectedDateNote = dateOverridesMap[selectedDateStr]?.note;
 
   return (
@@ -1208,17 +1333,37 @@ export default function Home() {
                         </div>
 
                         {errorMessage && (
-                          <div className="mb-3 bg-red-50 border border-red-100 text-red-600 text-[10px] p-2 rounded-xl flex items-start gap-1.5 leading-tight">
+                          <div
+                            className={`mb-3 border text-[10px] p-2 rounded-xl flex items-start gap-1.5 leading-tight ${
+                              isSameDayNotice
+                                ? "bg-amber-50 border-amber-200 text-amber-900"
+                                : "bg-red-50 border-red-100 text-red-600"
+                            }`}
+                          >
                             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                             <span>{errorMessage}</span>
                           </div>
                         )}
 
                         {readyWaUrl ? (
-                          <div className="bg-emerald-50 border border-emerald-200 p-3 rounded-xl text-center space-y-2.5">
-                            <div className="flex items-center justify-center gap-1 text-emerald-700 font-bold text-xs">
-                              <CheckCircle2 className="w-4 h-4" /> Jadwal
-                              Tersedia!
+                          <div
+                            className={`border p-3 rounded-xl text-center space-y-2.5 ${
+                              isSameDayNotice
+                                ? "bg-amber-50/70 border-amber-200"
+                                : "bg-emerald-50 border-emerald-200"
+                            }`}
+                          >
+                            <div
+                              className={`flex items-center justify-center gap-1 font-bold text-xs ${
+                                isSameDayNotice
+                                  ? "text-amber-900"
+                                  : "text-emerald-700"
+                              }`}
+                            >
+                              <CheckCircle2 className="w-4 h-4" />{" "}
+                              {isSameDayNotice
+                                ? "Wajib Konsultasi & Daftar via WA"
+                                : "Jadwal Tersedia!"}
                             </div>
                             <a
                               href={readyWaUrl}
@@ -1227,8 +1372,10 @@ export default function Home() {
                               className="w-full bg-[#25D366] text-white font-bold text-xs py-2.5 rounded-xl shadow-md hover:bg-[#1DA851] transition flex items-center justify-center gap-1.5"
                               onClick={() => setBookingCardId(null)}
                             >
-                              <MessageCircle className="w-4 h-4" /> Kirim Pesan
-                              ke WA
+                              <MessageCircle className="w-4 h-4" />{" "}
+                              {isSameDayNotice
+                                ? "Chat & Daftar via WA"
+                                : "Kirim Pesan ke WA"}
                             </a>
                           </div>
                         ) : (
@@ -1243,8 +1390,10 @@ export default function Home() {
                                 required
                                 value={inputDate}
                                 onChange={(e) => {
-                                  setInputDate(e.target.value);
+                                  const nextVal = e.target.value;
+                                  setInputDate(nextVal);
                                   setErrorMessage("");
+                                  setIsSameDayNotice(false);
                                 }}
                                 className="w-full bg-white border border-rose-200 text-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-rose-400 transition-all cursor-pointer"
                               />
@@ -1262,6 +1411,7 @@ export default function Home() {
                                 onChange={(e) => {
                                   setInputTime(e.target.value);
                                   setErrorMessage("");
+                                  setIsSameDayNotice(false);
                                 }}
                                 className="w-full bg-white border border-rose-200 text-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-rose-400 transition-all cursor-pointer"
                               />
@@ -1380,6 +1530,7 @@ export default function Home() {
                       );
                       const maxLimit = getMaxSessionsForDate(dateObj);
                       const isHoliday = maxLimit === 0;
+                      const isSameDay = isSameDayBookingBlocked(dateObj);
 
                       const isSelected =
                         selectedDate.getFullYear() === currentYear &&
@@ -1417,6 +1568,12 @@ export default function Home() {
                           {isHoliday ? (
                             <span className="text-[8px] font-bold uppercase leading-none mt-0.5 text-slate-400">
                               Libur
+                            </span>
+                          ) : isSameDay ? (
+                            <span
+                              className={`text-[8px] font-bold uppercase leading-none mt-0.5 ${isSelected ? "text-amber-100" : "text-amber-600"}`}
+                            >
+                              Via WA
                             </span>
                           ) : isFull ? (
                             <span
@@ -1459,6 +1616,21 @@ export default function Home() {
                         <CalendarIcon className="w-6 h-6" />
                       </div>
                     </div>
+
+                    {isSelectedDateSameDay && !isSelectedDateHoliday && (
+                      <div className="mb-4 bg-amber-50 border border-amber-200 text-amber-900 text-xs p-3.5 rounded-2xl flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <div>
+                          <strong className="block font-bold">
+                            Hari H — Wajib Konsultasi / Booking via WA
+                          </strong>
+                          <span>
+                            Pemasangan jadwal mandiri pada hari H tidak tersedia
+                            meskipun masih ada slot kosong.
+                          </span>
+                        </div>
+                      </div>
+                    )}
 
                     {isSelectedDateHoliday && (
                       <div className="mb-4 bg-red-50 border border-red-200 text-red-800 text-xs p-3.5 rounded-2xl flex items-start gap-2">
@@ -1533,6 +1705,30 @@ export default function Home() {
                         <Ban className="w-4 h-4 text-slate-400" /> Kelas Tidak
                         Tersedia (Libur)
                       </button>
+                    ) : isSelectedDateSameDay ? (
+                      <div className="space-y-2.5">
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full bg-slate-200 text-slate-400 font-bold py-3.5 px-6 rounded-2xl cursor-not-allowed flex items-center justify-center gap-2 text-sm"
+                        >
+                          <Ban className="w-4 h-4 text-slate-400" /> Request
+                          Slot Tanggal Ini
+                        </button>
+                        <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-2xl p-3 leading-relaxed">
+                          Untuk tanggal hari ini, request slot mandiri
+                          dinonaktifkan walaupun masih ada slot kosong. Silakan{" "}
+                          <a
+                            href={buildSameDayWaUrl(selectedDateStr)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-bold text-emerald-700 underline hover:text-emerald-800"
+                          >
+                            konsultasi via WhatsApp
+                          </a>{" "}
+                          dengan Miss Ken.
+                        </p>
+                      </div>
                     ) : isSelectedDateFull ? (
                       <button
                         disabled
@@ -1546,6 +1742,7 @@ export default function Home() {
                         onClick={() => {
                           setReqTime("");
                           setReqErrorMessage("");
+                          setIsReqSameDayNotice(false);
                           setReadyCalendarWaUrl(null);
                           if (allServices.length > 0 && !reqServiceId) {
                             setReqServiceId(allServices[0].id);
@@ -1902,20 +2099,40 @@ export default function Home() {
             </div>
 
             {reqErrorMessage && (
-              <div className="mb-4 bg-red-50 border border-red-100 text-red-600 text-xs p-3 rounded-xl flex items-start gap-2 leading-relaxed">
+              <div
+                className={`mb-4 border text-xs p-3 rounded-xl flex items-start gap-2 leading-relaxed ${
+                  isReqSameDayNotice
+                    ? "bg-amber-50 border-amber-200 text-amber-900"
+                    : "bg-red-50 border-red-100 text-red-600"
+                }`}
+              >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{reqErrorMessage}</span>
               </div>
             )}
 
             {readyCalendarWaUrl ? (
-              <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-2xl text-center space-y-3 my-4">
-                <div className="flex items-center justify-center gap-1.5 text-emerald-700 font-bold text-sm">
-                  <CheckCircle2 className="w-5 h-5" /> Slot Tersedia!
+              <div
+                className={`border p-4 rounded-2xl text-center space-y-3 my-4 ${
+                  isReqSameDayNotice
+                    ? "bg-amber-50/70 border-amber-200"
+                    : "bg-emerald-50 border-emerald-200"
+                }`}
+              >
+                <div
+                  className={`flex items-center justify-center gap-1.5 font-bold text-sm ${
+                    isReqSameDayNotice ? "text-amber-900" : "text-emerald-700"
+                  }`}
+                >
+                  <CheckCircle2 className="w-5 h-5" />{" "}
+                  {isReqSameDayNotice
+                    ? "Wajib Konsultasi & Daftar via WA"
+                    : "Slot Tersedia!"}
                 </div>
                 <p className="text-xs text-slate-600">
-                  Silakan klik tombol di bawah untuk melanjutkan pengiriman
-                  pesan request ke WhatsApp Miss Ken.
+                  {isReqSameDayNotice
+                    ? "Pemasangan jadwal pada hari H dialihkan ke WhatsApp Miss Ken agar bisa diatur langsung."
+                    : "Silakan klik tombol di bawah untuk melanjutkan pengiriman pesan request ke WhatsApp Miss Ken."}
                 </p>
                 <a
                   href={readyCalendarWaUrl}
@@ -1924,7 +2141,10 @@ export default function Home() {
                   className="w-full bg-[#25D366] text-white font-bold text-sm py-3.5 rounded-xl shadow-md hover:bg-[#1DA851] transition flex items-center justify-center gap-2"
                   onClick={() => setIsRequestSlotModalOpen(false)}
                 >
-                  <MessageCircle className="w-5 h-5" /> Kirim Pesan ke WhatsApp
+                  <MessageCircle className="w-5 h-5" />{" "}
+                  {isReqSameDayNotice
+                    ? "Chat & Daftar via WhatsApp"
+                    : "Kirim Pesan ke WhatsApp"}
                 </a>
               </div>
             ) : (
@@ -2000,7 +2220,11 @@ export default function Home() {
                     type="time"
                     required
                     value={reqTime}
-                    onChange={(e) => setReqTime(e.target.value)}
+                    onChange={(e) => {
+                      setReqTime(e.target.value);
+                      setReqErrorMessage("");
+                      setIsReqSameDayNotice(false);
+                    }}
                     className="w-full bg-slate-50 border border-rose-200 text-slate-800 text-sm rounded-xl px-4 py-2.5 focus:outline-none focus:ring-2 focus:ring-rose-400 transition-all cursor-pointer font-medium"
                   />
                 </div>

@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import {
   LayoutDashboard,
   BookOpen,
@@ -31,6 +31,10 @@ import {
   MapPin,
   AlertCircle,
   Check,
+  Users,
+  GraduationCap,
+  ClipboardCheck,
+  RefreshCw,
 } from "lucide-react";
 import { Playfair_Display, Signika } from "next/font/google";
 import { auth, db } from "@/lib/firebase";
@@ -113,6 +117,19 @@ interface FaqItem {
   icon?: string;
 }
 
+interface AttendanceRecord {
+  id: string;
+  studentName: string;
+  serviceName: string;
+  date: string; // YYYY-MM-DD
+  time?: string; // HH:mm
+  durationMinutes: number;
+  status: "completed" | "rescheduled" | "absent";
+  notes?: string;
+  source?: "calendar" | "manual";
+  calendarEventId?: string;
+}
+
 const COLOR_OPTIONS: Record<string, { bg: string; border: string }> = {
   rose: { bg: "bg-rose-50", border: "border-rose-200" },
   peach: { bg: "bg-orange-50", border: "border-orange-200" },
@@ -185,14 +202,79 @@ const formatRupiah = (value: string) => {
   return `Rp ${formatted}`;
 };
 
+const toLocalDateStr = (date: Date): string => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const formatMonthKey = (date: Date) => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+};
+
+const formatHours = (hours: number) => {
+  const rounded = Math.round(hours * 10) / 10;
+  return `${rounded % 1 === 0 ? rounded.toFixed(0) : rounded.toFixed(1)} jam`;
+};
+
+const parseLocalDateTime = (raw: string): Date | null => {
+  if (!raw) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const [y, m, d] = raw.split("-").map(Number);
+    return new Date(y, (m || 1) - 1, d || 1, 0, 0, 0);
+  }
+  const dt = new Date(raw);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+};
+
+// Cek apakah tanggal adalah hari H (pemesanan mandiri calon murid diblokir, wajib via WA)
+const isSameDayBookingBlocked = (date: Date, nowMs: number | null): boolean => {
+  if (nowMs === null) return false;
+  return toLocalDateStr(date) === toLocalDateStr(new Date(nowMs));
+};
+
+const buildWhatsAppBookingUrl = (phoneNumber: string, dateStr: string) => {
+  const cleanPhone = phoneNumber.replace(/[^0-9]/g, "") || "6281234567890";
+  const text = `Halo Miss Ken, saya ingin konsultasi & pasang jadwal untuk hari H (${dateStr}) via WhatsApp.`;
+  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`;
+};
+
+const parseCalendarSummary = (summary: string) => {
+  const raw = (summary || "Sesi Kelas").trim();
+  if (raw.includes(" - ")) {
+    const [left, ...rest] = raw.split(" - ");
+    return {
+      studentName: left.trim() || "Murid",
+      serviceName: rest.join(" - ").trim() || "Google Calendar",
+    };
+  }
+  return {
+    studentName: raw,
+    serviceName: "Google Calendar",
+  };
+};
+
 export default function AdminDashboardPage() {
   const router = useRouter();
 
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [nowMs, setNowMs] = useState<number | null>(null);
+  const [firestorePermissionNotice, setFirestorePermissionNotice] = useState<
+    string | null
+  >(null);
 
   const [activeTab, setActiveTab] = useState<
-    "overview" | "testimonials" | "services" | "schedule" | "terms" | "faqs"
+    | "overview"
+    | "attendance"
+    | "testimonials"
+    | "services"
+    | "schedule"
+    | "terms"
+    | "faqs"
   >("overview");
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
@@ -237,6 +319,38 @@ export default function AdminDashboardPage() {
   const [editingFaqId, setEditingFaqId] = useState<string | null>(null);
   const [faqForm, setFaqForm] = useState({ q: "", a: "", icon: "HelpCircle" });
 
+  // State Monthly Attendance & Teaching Overview
+  const [attendanceRecords, setAttendanceRecords] = useState<
+    AttendanceRecord[]
+  >([]);
+  const [isLoadingAttendance, setIsLoadingAttendance] = useState(true);
+  const [selectedAttendanceMonth, setSelectedAttendanceMonth] =
+    useState<string>("");
+  const [isAttendanceModalOpen, setIsAttendanceModalOpen] = useState(false);
+  const [editingAttendanceId, setEditingAttendanceId] = useState<string | null>(
+    null,
+  );
+  const [editingCalendarEventId, setEditingCalendarEventId] = useState<
+    string | null
+  >(null);
+  const [attendanceForm, setAttendanceForm] = useState<{
+    studentName: string;
+    serviceName: string;
+    date: string;
+    time: string;
+    durationMinutes: string;
+    status: "completed" | "rescheduled" | "absent";
+    notes: string;
+  }>({
+    studentName: "",
+    serviceName: "",
+    date: "",
+    time: "16:00",
+    durationMinutes: "60",
+    status: "completed",
+    notes: "",
+  });
+
   const [serviceForm, setServiceForm] = useState({
     category: "online" as "online" | "offline",
     name: "",
@@ -249,25 +363,51 @@ export default function AdminDashboardPage() {
   const [durationNum, setDurationNum] = useState("60");
   const [durationUnit, setDurationUnit] = useState("Menit");
 
+  const handleFirestoreError = useCallback((err: unknown, context: string) => {
+    const code =
+      typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: unknown }).code)
+        : "";
+    if (code === "permission-denied") {
+      setFirestorePermissionNotice(
+        "Akses Firestore ditolak (Missing or insufficient permissions). Pastikan Firestore Rules mengizinkan user yang login membaca/menulis koleksi attendance_logs dan koleksi admin.",
+      );
+    }
+    console.warn(`[${context}]`, err);
+  }, []);
+
   useEffect(() => {
+    const syncNow = () => setNowMs(Date.now());
+    syncNow();
+
     const today = new Date();
+    const todayStr = toLocalDateStr(today);
     setCurrentMonthDate(today);
     setSelectedDate(today);
+    setSelectedAttendanceMonth(formatMonthKey(today));
+    setAttendanceForm((prev) =>
+      prev.date ? prev : { ...prev, date: todayStr },
+    );
+
+    const intervalId = window.setInterval(syncNow, 60_000);
+    return () => window.clearInterval(intervalId);
   }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       if (!currentUser) {
+        setUser(null);
+        setAuthLoading(false);
         router.push("/admin/login");
       } else {
         setUser(currentUser);
+        setAuthLoading(false);
       }
-      setAuthLoading(false);
     });
     return () => unsubscribe();
   }, [router]);
 
-  const fetchTestimonials = async () => {
+  const fetchTestimonials = useCallback(async () => {
     setIsLoadingTestimonials(true);
     try {
       let q;
@@ -305,13 +445,13 @@ export default function AdminDashboardPage() {
       });
       setTestimonials(fetched);
     } catch (err) {
-      console.error("Gagal mengambil testimonial:", err);
+      handleFirestoreError(err, "fetchTestimonials");
     } finally {
       setIsLoadingTestimonials(false);
     }
-  };
+  }, [handleFirestoreError]);
 
-  const fetchServices = async () => {
+  const fetchServices = useCallback(async () => {
     setIsLoadingServices(true);
     try {
       const snapshot = await getDocs(collection(db, "services"));
@@ -321,13 +461,13 @@ export default function AdminDashboardPage() {
       });
       setServices(fetched);
     } catch (err) {
-      console.error("Gagal mengambil layanan:", err);
+      handleFirestoreError(err, "fetchServices");
     } finally {
       setIsLoadingServices(false);
     }
-  };
+  }, [handleFirestoreError]);
 
-  const fetchDateOverrides = async () => {
+  const fetchDateOverrides = useCallback(async () => {
     try {
       const snapshot = await getDocs(collection(db, "date_overrides"));
       const map: Record<string, DateOverrideItem> = {};
@@ -341,26 +481,28 @@ export default function AdminDashboardPage() {
       setDateOverridesMap(map);
       setDateOverridesList(list);
     } catch (err) {
-      console.error("Gagal mengambil aturan jadwal:", err);
+      handleFirestoreError(err, "fetchDateOverrides");
     }
-  };
+  }, [handleFirestoreError]);
 
-  const fetchSchedules = async () => {
+  const fetchSchedules = useCallback(async () => {
     setIsLoadingSchedules(true);
     try {
-      const res = await fetch("/api/get-schedule");
+      const res = await fetch("/api/get-schedule?scope=dashboard", {
+        cache: "no-store",
+      });
       const result = await res.json();
-      if (result.success) {
+      if (result.success && Array.isArray(result.data)) {
         setSchedules(result.data);
       }
     } catch (err) {
-      console.error("Gagal mengambil kalender:", err);
+      console.warn("[fetchSchedules]", err);
     } finally {
       setIsLoadingSchedules(false);
     }
-  };
+  }, []);
 
-  const fetchTerms = async () => {
+  const fetchTerms = useCallback(async () => {
     setIsLoadingTerms(true);
     try {
       const snapshot = await getDocs(collection(db, "terms"));
@@ -370,13 +512,13 @@ export default function AdminDashboardPage() {
       });
       setTerms(fetched);
     } catch (err) {
-      console.error("Gagal mengambil S&K:", err);
+      handleFirestoreError(err, "fetchTerms");
     } finally {
       setIsLoadingTerms(false);
     }
-  };
+  }, [handleFirestoreError]);
 
-  const fetchFaqs = async () => {
+  const fetchFaqs = useCallback(async () => {
     setIsLoadingFaqs(true);
     try {
       const snapshot = await getDocs(collection(db, "faqs"));
@@ -386,53 +528,391 @@ export default function AdminDashboardPage() {
       });
       setFaqs(fetched);
     } catch (err) {
-      console.error("Gagal mengambil FAQ:", err);
+      handleFirestoreError(err, "fetchFaqs");
     } finally {
       setIsLoadingFaqs(false);
     }
-  };
+  }, [handleFirestoreError]);
+
+  const fetchAttendanceRecords = useCallback(async () => {
+    if (!auth.currentUser) {
+      setIsLoadingAttendance(false);
+      return;
+    }
+    setIsLoadingAttendance(true);
+    try {
+      const snapshot = await getDocs(collection(db, "attendance_logs"));
+      const fetched: AttendanceRecord[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        fetched.push({
+          id: docSnap.id,
+          studentName: data.studentName || "Murid",
+          serviceName: data.serviceName || "Kelas Bahasa Inggris",
+          date: data.date || "",
+          time: data.time || "",
+          durationMinutes: Number(data.durationMinutes) || 60,
+          status:
+            data.status === "rescheduled" || data.status === "absent"
+              ? data.status
+              : "completed",
+          notes: data.notes || "",
+          source: data.source === "calendar" ? "calendar" : "manual",
+          calendarEventId: data.calendarEventId || undefined,
+        });
+      });
+      setAttendanceRecords(fetched);
+    } catch (err) {
+      handleFirestoreError(err, "fetchAttendanceRecords");
+    } finally {
+      setIsLoadingAttendance(false);
+    }
+  }, [handleFirestoreError]);
+
+  const handleSyncAll = useCallback(async () => {
+    setNowMs(Date.now());
+    await Promise.all([fetchSchedules(), fetchAttendanceRecords()]);
+  }, [fetchSchedules, fetchAttendanceRecords]);
 
   useEffect(() => {
-    if (user) {
-      fetchTestimonials();
-      fetchServices();
-      fetchDateOverrides();
-      fetchSchedules();
-      fetchTerms();
-      fetchFaqs();
-    }
-  }, [user]);
+    if (!user || authLoading) return;
+    fetchTestimonials();
+    fetchServices();
+    fetchDateOverrides();
+    fetchSchedules();
+    fetchTerms();
+    fetchFaqs();
+    fetchAttendanceRecords();
+  }, [
+    user,
+    authLoading,
+    fetchTestimonials,
+    fetchServices,
+    fetchDateOverrides,
+    fetchSchedules,
+    fetchTerms,
+    fetchFaqs,
+    fetchAttendanceRecords,
+  ]);
 
+  // Sabtu (day === 6) default libur (0 sesi), namun tetap bisa dibuka manual via date_overrides (isHoliday: false)
   const getMaxSessionsForDate = (date: Date): number => {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const dayNum = String(date.getDate()).padStart(2, "0");
-    const dateStr = `${year}-${month}-${dayNum}`;
+    const dateStr = toLocalDateStr(date);
+    const day = date.getDay();
 
     const override = dateOverridesMap[dateStr];
     if (override !== undefined) {
       if (override.isHoliday) return 0;
-      return 4;
+      if (day === 6) return 3;
     }
 
-    const day = date.getDay();
     switch (day) {
       case 1:
-        return 4;
+        return 5;
       case 2:
-        return 3;
+        return 4;
       case 3:
         return 5;
       case 4:
-        return 4;
+        return 3;
       case 5:
         return 5;
       case 6:
         return 0;
       case 0:
-        return 4;
+        return 3;
       default:
         return 4;
+    }
+  };
+
+  // Sinkronisasi Google Calendar (schedules) + log/override Firestore (attendanceRecords)
+  const mergedAttendanceRecords = useMemo<AttendanceRecord[]>(() => {
+    if (nowMs === null) return [];
+
+    const now = new Date(nowMs);
+    const overrideByEventId = new Map<string, AttendanceRecord>();
+    const manualRecords: AttendanceRecord[] = [];
+
+    for (const rec of attendanceRecords) {
+      if (rec.calendarEventId) {
+        overrideByEventId.set(rec.calendarEventId, rec);
+      } else {
+        manualRecords.push(rec);
+      }
+    }
+
+    const matchedEventIds = new Set<string>();
+
+    const fromCalendar: AttendanceRecord[] = schedules
+      .map((evt): AttendanceRecord | null => {
+        const start = parseLocalDateTime(evt.start);
+        if (!start) return null;
+
+        const parsedEnd = evt.end ? parseLocalDateTime(evt.end) : null;
+        const end = parsedEnd || new Date(start.getTime() + 60 * 60000);
+
+        const dateStr = toLocalDateStr(start);
+        const timeStr = `${String(start.getHours()).padStart(2, "0")}:${String(start.getMinutes()).padStart(2, "0")}`;
+        const diffMins = Math.max(
+          15,
+          Math.round((end.getTime() - start.getTime()) / 60000) || 60,
+        );
+        const parsed = parseCalendarSummary(evt.summary);
+        const defaultStatus: "completed" | "rescheduled" | "absent" =
+          end <= now ? "completed" : "rescheduled";
+
+        const savedOverride = overrideByEventId.get(evt.id);
+        if (savedOverride) {
+          matchedEventIds.add(evt.id);
+          return {
+            ...savedOverride,
+            id: savedOverride.id,
+            source: "calendar",
+            calendarEventId: evt.id,
+          };
+        }
+
+        return {
+          id: `gcal_${evt.id}`,
+          studentName: parsed.studentName,
+          serviceName: parsed.serviceName,
+          date: dateStr,
+          time: timeStr,
+          durationMinutes: diffMins,
+          status: defaultStatus,
+          notes: "Otomatis dari Google Calendar",
+          source: "calendar",
+          calendarEventId: evt.id,
+        };
+      })
+      .filter((item): item is AttendanceRecord => item !== null);
+
+    const orphanCalendarRecords: AttendanceRecord[] = [];
+    overrideByEventId.forEach((rec, evtId) => {
+      if (!matchedEventIds.has(evtId)) {
+        orphanCalendarRecords.push(rec);
+      }
+    });
+
+    return [...fromCalendar, ...orphanCalendarRecords, ...manualRecords].sort(
+      (a, b) => {
+        const keyA = `${a.date} ${a.time || "00:00"}`;
+        const keyB = `${b.date} ${b.time || "00:00"}`;
+        return keyB.localeCompare(keyA);
+      },
+    );
+  }, [schedules, attendanceRecords, nowMs]);
+
+  // Filter berdasarkan bulan yang dipilih (format YYYY-MM)
+  const filteredAttendanceList = useMemo(() => {
+    if (!selectedAttendanceMonth) return mergedAttendanceRecords;
+    return mergedAttendanceRecords.filter((rec) =>
+      rec.date?.startsWith(selectedAttendanceMonth),
+    );
+  }, [mergedAttendanceRecords, selectedAttendanceMonth]);
+
+  // Perhitungan Teaching Overview untuk bulan terpilih + jam mengajar minggu berjalan
+  const teachingOverview = useMemo(() => {
+    const monthRecords = filteredAttendanceList;
+    const completedRecords = monthRecords.filter(
+      (rec) => rec.status === "completed",
+    );
+
+    const uniqueStudents = new Set(
+      monthRecords
+        .map((rec) => rec.studentName.trim().toLowerCase())
+        .filter(Boolean),
+    );
+
+    const totalMonthMinutes = completedRecords.reduce(
+      (acc, rec) => acc + (Number(rec.durationMinutes) || 0),
+      0,
+    );
+
+    let weekMinutes = 0;
+    if (nowMs !== null) {
+      const now = new Date(nowMs);
+      const dayOfWeek = now.getDay();
+      const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+      const weekStart = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + diffToMonday,
+      );
+      weekStart.setHours(0, 0, 0, 0);
+      const weekEnd = new Date(weekStart);
+      weekEnd.setDate(weekStart.getDate() + 7);
+
+      const weekCompletedRecords = mergedAttendanceRecords.filter((rec) => {
+        if (rec.status !== "completed" || !rec.date) return false;
+        const [y, m, d] = rec.date.split("-").map(Number);
+        const recDate = new Date(y, (m || 1) - 1, d || 1);
+        return recDate >= weekStart && recDate < weekEnd;
+      });
+
+      weekMinutes = weekCompletedRecords.reduce(
+        (acc, rec) => acc + (Number(rec.durationMinutes) || 0),
+        0,
+      );
+    }
+
+    return {
+      completedClasses: completedRecords.length,
+      monthHours: totalMonthMinutes / 60,
+      weekHours: weekMinutes / 60,
+      studentsTaught: uniqueStudents.size,
+      totalRecordsInMonth: monthRecords.length,
+    };
+  }, [filteredAttendanceList, mergedAttendanceRecords, nowMs]);
+
+  const handleOpenAddAttendance = () => {
+    setEditingAttendanceId(null);
+    setEditingCalendarEventId(null);
+    const now = new Date();
+    const currentMonthStr = formatMonthKey(now);
+    const todayStr = toLocalDateStr(now);
+    const activeMonth = selectedAttendanceMonth || currentMonthStr;
+    const defaultDate =
+      activeMonth === currentMonthStr ? todayStr : `${activeMonth}-01`;
+
+    setAttendanceForm({
+      studentName: "",
+      serviceName: services[0]?.name || "Private English Class",
+      date: defaultDate,
+      time: "16:00",
+      durationMinutes: "60",
+      status: "completed",
+      notes: "",
+    });
+    setIsAttendanceModalOpen(true);
+  };
+
+  const handleOpenEditAttendance = (rec: AttendanceRecord) => {
+    if (rec.calendarEventId) {
+      const existingDoc = attendanceRecords.find(
+        (r) => r.calendarEventId === rec.calendarEventId,
+      );
+      setEditingAttendanceId(existingDoc ? existingDoc.id : null);
+      setEditingCalendarEventId(rec.calendarEventId);
+    } else {
+      setEditingAttendanceId(rec.id);
+      setEditingCalendarEventId(null);
+    }
+
+    setAttendanceForm({
+      studentName: rec.studentName,
+      serviceName: rec.serviceName,
+      date: rec.date,
+      time: rec.time || "16:00",
+      durationMinutes: String(rec.durationMinutes || 60),
+      status: rec.status,
+      notes: rec.notes || "",
+    });
+    setIsAttendanceModalOpen(true);
+  };
+
+  const handleQuickStatusChange = async (
+    rec: AttendanceRecord,
+    newStatus: "completed" | "rescheduled" | "absent",
+  ) => {
+    const payload = {
+      studentName: rec.studentName,
+      serviceName: rec.serviceName,
+      date: rec.date,
+      time: rec.time || "",
+      durationMinutes: Number(rec.durationMinutes) || 60,
+      status: newStatus,
+      notes: rec.notes || "",
+      source: rec.calendarEventId ? ("calendar" as const) : ("manual" as const),
+      calendarEventId: rec.calendarEventId || null,
+    };
+
+    try {
+      if (rec.calendarEventId) {
+        const existingDoc = attendanceRecords.find(
+          (r) => r.calendarEventId === rec.calendarEventId,
+        );
+        if (existingDoc) {
+          await updateDoc(doc(db, "attendance_logs", existingDoc.id), payload);
+        } else {
+          await addDoc(collection(db, "attendance_logs"), {
+            ...payload,
+            createdAt: serverTimestamp(),
+          });
+        }
+      } else {
+        await updateDoc(doc(db, "attendance_logs", rec.id), payload);
+      }
+      await fetchAttendanceRecords();
+    } catch (err) {
+      handleFirestoreError(err, "handleQuickStatusChange");
+    }
+  };
+
+  const handleSaveAttendance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!attendanceForm.studentName.trim() || !attendanceForm.date) return;
+
+    const payload = {
+      studentName: attendanceForm.studentName.trim(),
+      serviceName: attendanceForm.serviceName.trim() || "Kelas Bahasa Inggris",
+      date: attendanceForm.date,
+      time: attendanceForm.time,
+      durationMinutes: Math.max(
+        15,
+        Number(attendanceForm.durationMinutes) || 60,
+      ),
+      status: attendanceForm.status,
+      notes: attendanceForm.notes.trim(),
+      source: editingCalendarEventId
+        ? ("calendar" as const)
+        : ("manual" as const),
+      calendarEventId: editingCalendarEventId || null,
+    };
+
+    try {
+      if (editingAttendanceId) {
+        await updateDoc(
+          doc(db, "attendance_logs", editingAttendanceId),
+          payload,
+        );
+      } else {
+        await addDoc(collection(db, "attendance_logs"), {
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+      }
+      setIsAttendanceModalOpen(false);
+      setEditingAttendanceId(null);
+      setEditingCalendarEventId(null);
+      if (payload.date.length >= 7) {
+        setSelectedAttendanceMonth(payload.date.slice(0, 7));
+      }
+      await fetchAttendanceRecords();
+    } catch (err) {
+      handleFirestoreError(err, "handleSaveAttendance");
+    }
+  };
+
+  const handleDeleteAttendance = async (rec: AttendanceRecord) => {
+    if (confirm("Hapus catatan kehadiran ini?")) {
+      try {
+        if (rec.calendarEventId) {
+          const existingDoc = attendanceRecords.find(
+            (r) => r.calendarEventId === rec.calendarEventId,
+          );
+          if (existingDoc) {
+            await deleteDoc(doc(db, "attendance_logs", existingDoc.id));
+            await fetchAttendanceRecords();
+          }
+        } else {
+          await deleteDoc(doc(db, "attendance_logs", rec.id));
+          await fetchAttendanceRecords();
+        }
+      } catch (err) {
+        handleFirestoreError(err, "handleDeleteAttendance");
+      }
     }
   };
 
@@ -443,10 +923,7 @@ export default function AdminDashboardPage() {
 
   const handleSetDateStatus = async (isHoliday: boolean) => {
     if (!selectedDate) return;
-    const year = selectedDate.getFullYear();
-    const month = String(selectedDate.getMonth() + 1).padStart(2, "0");
-    const dayNum = String(selectedDate.getDate()).padStart(2, "0");
-    const dateStr = `${year}-${month}-${dayNum}`;
+    const dateStr = toLocalDateStr(selectedDate);
 
     setIsSavingOverride(true);
     try {
@@ -462,10 +939,7 @@ export default function AdminDashboardPage() {
       setOverrideNote("");
       await fetchDateOverrides();
     } catch (err) {
-      console.error("Gagal menyimpan tanggal:", err);
-      alert(
-        "Gagal memperbarui status tanggal. Periksa koneksi atau izin database.",
-      );
+      handleFirestoreError(err, "handleSetDateStatus");
     } finally {
       setIsSavingOverride(false);
     }
@@ -477,7 +951,7 @@ export default function AdminDashboardPage() {
         await deleteDoc(doc(db, "date_overrides", dateId));
         await fetchDateOverrides();
       } catch (err) {
-        console.error("Gagal menghapus aturan jadwal:", err);
+        handleFirestoreError(err, "handleDeleteDateOverride");
       }
     }
   };
@@ -489,7 +963,7 @@ export default function AdminDashboardPage() {
       });
       fetchTestimonials();
     } catch (err) {
-      console.error("Gagal menyetujui testimonial:", err);
+      handleFirestoreError(err, "handleApproveTestimonial");
     }
   };
 
@@ -514,7 +988,7 @@ export default function AdminDashboardPage() {
       setReplyText("");
       fetchTestimonials();
     } catch (err) {
-      console.error("Gagal membalas:", err);
+      handleFirestoreError(err, "handleSaveReply");
     } finally {
       setIsSubmittingReply(false);
     }
@@ -526,7 +1000,7 @@ export default function AdminDashboardPage() {
         await deleteDoc(doc(db, "testimonials", id));
         fetchTestimonials();
       } catch (err) {
-        console.error("Gagal menghapus testimonial:", err);
+        handleFirestoreError(err, "handleDeleteTestimonial");
       }
     }
   };
@@ -588,7 +1062,7 @@ export default function AdminDashboardPage() {
       setEditingServiceId(null);
       fetchServices();
     } catch (err) {
-      console.error("Gagal menyimpan program:", err);
+      handleFirestoreError(err, "handleSaveService");
     }
   };
 
@@ -598,7 +1072,7 @@ export default function AdminDashboardPage() {
         await deleteDoc(doc(db, "services", id));
         fetchServices();
       } catch (err) {
-        console.error("Gagal menghapus program:", err);
+        handleFirestoreError(err, "handleDeleteService");
       }
     }
   };
@@ -634,7 +1108,7 @@ export default function AdminDashboardPage() {
       setEditingTermId(null);
       fetchTerms();
     } catch (err) {
-      console.error("Gagal menyimpan S&K:", err);
+      handleFirestoreError(err, "handleSaveTerm");
     }
   };
 
@@ -644,7 +1118,7 @@ export default function AdminDashboardPage() {
         await deleteDoc(doc(db, "terms", id));
         fetchTerms();
       } catch (err) {
-        console.error("Gagal menghapus S&K:", err);
+        handleFirestoreError(err, "handleDeleteTerm");
       }
     }
   };
@@ -676,7 +1150,7 @@ export default function AdminDashboardPage() {
       setEditingFaqId(null);
       fetchFaqs();
     } catch (err) {
-      console.error("Gagal menyimpan FAQ:", err);
+      handleFirestoreError(err, "handleSaveFaq");
     }
   };
 
@@ -686,7 +1160,7 @@ export default function AdminDashboardPage() {
         await deleteDoc(doc(db, "faqs", id));
         fetchFaqs();
       } catch (err) {
-        console.error("Gagal menghapus FAQ:", err);
+        handleFirestoreError(err, "handleDeleteFaq");
       }
     }
   };
@@ -708,7 +1182,8 @@ export default function AdminDashboardPage() {
 
   const selectedDateEvents = schedules.filter((event) => {
     if (!selectedDate) return false;
-    const eventStart = new Date(event.start);
+    const eventStart = parseLocalDateTime(event.start);
+    if (!eventStart) return false;
     return (
       eventStart.getFullYear() === selectedDate.getFullYear() &&
       eventStart.getMonth() === selectedDate.getMonth() &&
@@ -718,7 +1193,8 @@ export default function AdminDashboardPage() {
 
   const getEventsForDay = (day: number) => {
     return schedules.filter((event) => {
-      const eventStart = new Date(event.start);
+      const eventStart = parseLocalDateTime(event.start);
+      if (!eventStart) return false;
       return (
         eventStart.getFullYear() === currentYear &&
         eventStart.getMonth() === currentMonth &&
@@ -731,10 +1207,11 @@ export default function AdminDashboardPage() {
     ? getMaxSessionsForDate(selectedDate)
     : 4;
   const isSelectedDateHoliday = selectedDayMaxSessions === 0;
+  const isSelectedDateSameDay = selectedDate
+    ? isSameDayBookingBlocked(selectedDate, nowMs)
+    : false;
 
-  const selectedDateStr = selectedDate
-    ? `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, "0")}-${String(selectedDate.getDate()).padStart(2, "0")}`
-    : "";
+  const selectedDateStr = selectedDate ? toLocalDateStr(selectedDate) : "";
   const selectedDateOverride = dateOverridesMap[selectedDateStr];
 
   const pendingTestimonialsCount = testimonials.filter(
@@ -781,7 +1258,29 @@ export default function AdminDashboardPage() {
                   : "text-slate-600 hover:bg-slate-100"
               }`}
             >
-              <LayoutDashboard className="w-4 h-4" /> Overview
+              <LayoutDashboard className="w-4 h-4" /> Teaching Overview
+            </button>
+
+            <button
+              onClick={() => setActiveTab("attendance")}
+              className={`w-full text-left px-4 py-3 rounded-2xl font-bold text-xs flex items-center justify-between transition ${
+                activeTab === "attendance"
+                  ? "bg-rose-500 text-white shadow-md shadow-rose-500/20"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              <div className="flex items-center gap-3">
+                <ClipboardCheck className="w-4 h-4" /> Monthly Attendance
+              </div>
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                  activeTab === "attendance"
+                    ? "bg-white/20 text-white"
+                    : "bg-rose-100 text-rose-600"
+                }`}
+              >
+                {filteredAttendanceList.length}
+              </span>
             </button>
 
             <button
@@ -967,7 +1466,21 @@ export default function AdminDashboardPage() {
                 : "text-slate-600"
             }`}
           >
-            <LayoutDashboard className="w-4 h-4" /> Overview
+            <LayoutDashboard className="w-4 h-4" /> Teaching Overview
+          </button>
+          <button
+            onClick={() => {
+              setActiveTab("attendance");
+              setIsMobileSidebarOpen(false);
+            }}
+            className={`w-full text-left p-3 rounded-xl font-bold text-xs flex items-center gap-2 ${
+              activeTab === "attendance"
+                ? "bg-rose-500 text-white"
+                : "text-slate-600"
+            }`}
+          >
+            <ClipboardCheck className="w-4 h-4" /> Monthly Attendance (
+            {filteredAttendanceList.length})
           </button>
           <button
             onClick={() => {
@@ -1050,147 +1563,350 @@ export default function AdminDashboardPage() {
       )}
 
       {/* MAIN CONTENT AREA */}
-      <main className="flex-1 p-4 md:p-8 max-w-6xl mx-auto w-full bg-gradient-to-b from-white via-white to-rose-50/20 min-h-screen">
-        {/* TAB 1: OVERVIEW */}
+      <main className="flex-1 p-4 md:p-8 max-w-6xl mx-auto w-full bg-gradient-to-b from-white via-white to-rose-50/20 min-h-screen space-y-4">
+        {firestorePermissionNotice && (
+          <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl p-4 text-xs flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">Peringatan Akses Firestore</p>
+                <p className="mt-0.5 text-amber-800">
+                  {firestorePermissionNotice}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setFirestorePermissionNotice(null);
+                handleSyncAll();
+              }}
+              className="text-[11px] font-bold text-amber-800 underline shrink-0"
+            >
+              Coba Lagi
+            </button>
+          </div>
+        )}
+
+        {/* TAB 1: TEACHING OVERVIEW */}
         {activeTab === "overview" && (
           <div className="space-y-6 animate-in fade-in duration-200">
-            <div>
-              <p className="text-rose-500 text-xs font-semibold uppercase tracking-wider mb-0.5">
-                Ringkasan Aktivitas
-              </p>
-              <h2
-                className={`${playfair.className} text-2xl font-bold text-slate-900`}
-              >
-                Selamat Datang, Miss Ken
-              </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <p className="text-rose-500 text-xs font-semibold uppercase tracking-wider mb-0.5">
+                  Teaching Overview • Google Calendar Sync
+                </p>
+                <h2
+                  className={`${playfair.className} text-2xl font-bold text-slate-900`}
+                >
+                  Ringkasan Mengajar, Miss Ken
+                </h2>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="overview-month"
+                  className="text-xs font-semibold text-slate-500"
+                >
+                  Periode Bulan:
+                </label>
+                <input
+                  id="overview-month"
+                  type="month"
+                  value={selectedAttendanceMonth}
+                  onChange={(e) => setSelectedAttendanceMonth(e.target.value)}
+                  className="bg-white border border-rose-200 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleSyncAll}
+                  className="p-2 bg-white border border-rose-200 rounded-xl text-rose-600 hover:bg-rose-50 transition"
+                  title="Sinkronkan Google Calendar & Kehadiran"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isLoadingSchedules || isLoadingAttendance ? "animate-spin" : ""}`}
+                  />
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="bg-white border border-rose-100/80 rounded-2xl p-5 shadow-2xs">
                 <div className="flex justify-between items-start mb-3">
                   <span className="text-xs font-semibold text-slate-500">
-                    Total Testimonial
+                    Completed Classes
                   </span>
-                  <MessageSquare className="w-4 h-4 text-rose-400" />
+                  <GraduationCap className="w-4 h-4 text-rose-500" />
                 </div>
                 <h3
                   className={`${playfair.className} text-2xl font-bold text-slate-900`}
                 >
-                  {testimonials.length}
+                  {teachingOverview.completedClasses}
                 </h3>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Kelas selesai pada{" "}
+                  {selectedAttendanceMonth || "semua periode"}
+                </p>
               </div>
 
               <div className="bg-white border border-rose-100/80 rounded-2xl p-5 shadow-2xs">
                 <div className="flex justify-between items-start mb-3">
                   <span className="text-xs font-semibold text-slate-500">
-                    Pending Review
+                    Teaching Hours (Week / Month)
                   </span>
-                  <Sparkles className="w-4 h-4 text-amber-500" />
+                  <Clock className="w-4 h-4 text-rose-500" />
                 </div>
                 <h3
                   className={`${playfair.className} text-2xl font-bold text-slate-900`}
                 >
-                  {pendingTestimonialsCount}
+                  {formatHours(teachingOverview.weekHours)}{" "}
+                  <span className="text-sm font-normal text-slate-400">
+                    / {formatHours(teachingOverview.monthHours)}
+                  </span>
                 </h3>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Minggu ini vs total bulan terpilih
+                </p>
               </div>
 
               <div className="bg-white border border-rose-100/80 rounded-2xl p-5 shadow-2xs">
                 <div className="flex justify-between items-start mb-3">
                   <span className="text-xs font-semibold text-slate-500">
-                    Program Aktif
+                    Students Taught
                   </span>
-                  <BookOpen className="w-4 h-4 text-rose-400" />
+                  <Users className="w-4 h-4 text-rose-500" />
                 </div>
                 <h3
                   className={`${playfair.className} text-2xl font-bold text-slate-900`}
                 >
-                  {services.length}
+                  {teachingOverview.studentsTaught}
                 </h3>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Murid tercatat pada{" "}
+                  {selectedAttendanceMonth || "semua periode"}
+                </p>
               </div>
             </div>
 
             <div className="bg-white border border-rose-100/80 rounded-3xl p-6 shadow-2xs">
               <div className="flex justify-between items-center mb-4">
-                <h3
-                  className={`${playfair.className} text-lg font-bold text-slate-900`}
-                >
-                  Testimonial Terbaru
-                </h3>
+                <div>
+                  <h3
+                    className={`${playfair.className} text-lg font-bold text-slate-900`}
+                  >
+                    Rekap Kehadiran ({filteredAttendanceList.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Tersinkronisasi otomatis dengan jadwal Google Calendar untuk
+                    bulan {selectedAttendanceMonth || "terpilih"}.
+                  </p>
+                </div>
                 <button
-                  onClick={() => setActiveTab("testimonials")}
+                  onClick={() => setActiveTab("attendance")}
                   className="text-xs font-semibold text-rose-600 hover:underline"
                 >
-                  Kelola Semua
+                  Buka Monthly Attendance
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-                {testimonials.slice(0, 3).map((item) => {
-                  const isPending = item.status === "pending" || !item.status;
-                  const colorStyle =
-                    COLOR_OPTIONS[item.cardColor || "rose"] ||
-                    COLOR_OPTIONS["rose"];
-
-                  return (
+              {isLoadingAttendance || isLoadingSchedules ? (
+                <div className="flex justify-center py-8 text-rose-400">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                </div>
+              ) : filteredAttendanceList.length === 0 ? (
+                <div className="text-center py-6 bg-rose-50/30 rounded-2xl border border-dashed border-rose-200 text-slate-500 text-xs">
+                  Belum ada sesi di Google Calendar maupun catatan kehadiran
+                  pada bulan {selectedAttendanceMonth || "ini"}.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredAttendanceList.slice(0, 5).map((rec) => (
                     <div
-                      key={item.id}
-                      className={`${colorStyle.bg} border-2 ${colorStyle.border} rounded-3xl p-4 shadow-sm flex flex-col justify-between overflow-hidden w-full`}
+                      key={rec.id}
+                      className="flex items-center justify-between p-3 rounded-2xl bg-rose-50/30 border border-rose-100 text-xs"
                     >
-                      <div className="overflow-hidden">
-                        <div className="flex justify-between items-start mb-2">
-                          <div className="overflow-hidden">
-                            <h4
-                              className={`${playfair.className} font-bold text-sm text-rose-950 truncate`}
-                              title={item.name}
-                            >
-                              {item.name}
-                            </h4>
-                            <p className="text-[10px] text-slate-400">
-                              {item.createdAt}
-                            </p>
-                          </div>
-                          <span
-                            className={`text-[9px] font-bold px-2 py-0.5 rounded-full uppercase shrink-0 ${
-                              isPending
-                                ? "bg-amber-100 text-amber-700"
-                                : "bg-emerald-100 text-emerald-700"
-                            }`}
-                          >
-                            {isPending ? "Pending" : "Approved"}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-0.5 mb-2 text-amber-400">
-                          {Array.from({ length: item.rating || 5 }).map(
-                            (_, i) => (
-                              <Star
-                                key={i}
-                                className="w-3.5 h-3.5 fill-amber-400 text-amber-400"
-                              />
-                            ),
-                          )}
-                        </div>
-
-                        <div className="text-slate-700 text-xs leading-relaxed mb-3 whitespace-pre-line break-words overflow-hidden">
-                          {renderContentWithMedia(item.content)}
-                        </div>
+                      <div>
+                        <span className="font-bold text-slate-800">
+                          {rec.studentName}
+                        </span>
+                        <span className="text-slate-400 mx-2">•</span>
+                        <span className="text-slate-600">
+                          {rec.serviceName}
+                        </span>
                       </div>
-
-                      {item.teacherReply && (
-                        <div className="bg-white/70 p-2.5 rounded-xl border border-rose-100 overflow-hidden mt-2">
-                          <span className="text-[10px] font-bold text-rose-600 block mb-0.5">
-                            Balasan Anda:
-                          </span>
-                          <p className="text-[10px] text-slate-600 italic break-words">
-                            "{item.teacherReply}"
-                          </p>
-                        </div>
-                      )}
+                      <div className="flex items-center gap-3">
+                        <span className="text-slate-500">{rec.date}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            rec.status === "completed"
+                              ? "bg-emerald-100 text-emerald-700"
+                              : rec.status === "rescheduled"
+                                ? "bg-amber-100 text-amber-700"
+                                : "bg-red-100 text-red-700"
+                          }`}
+                        >
+                          {rec.status}
+                        </span>
+                      </div>
                     </div>
-                  );
-                })}
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB MONTHLY ATTENDANCE */}
+        {activeTab === "attendance" && (
+          <div className="space-y-6 animate-in fade-in duration-200">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div>
+                <p className="text-rose-500 text-xs font-semibold uppercase tracking-wider mb-0.5">
+                  Tersinkronisasi Otomatis • Google Calendar
+                </p>
+                <h2
+                  className={`${playfair.className} text-2xl font-bold text-slate-900`}
+                >
+                  Monthly Attendance
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="month"
+                  value={selectedAttendanceMonth}
+                  onChange={(e) => setSelectedAttendanceMonth(e.target.value)}
+                  className="bg-white border border-rose-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleSyncAll}
+                  className="bg-white border border-rose-200 text-rose-600 text-xs font-semibold px-3.5 py-2 rounded-xl hover:bg-rose-50 transition flex items-center gap-1.5"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isLoadingSchedules || isLoadingAttendance ? "animate-spin" : ""}`}
+                  />{" "}
+                  Sinkron Kalender
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenAddAttendance}
+                  className="bg-rose-500 text-white text-xs font-semibold px-4 py-2 rounded-xl hover:bg-rose-600 transition flex items-center gap-1.5 shadow-2xs"
+                >
+                  <Plus className="w-4 h-4" /> Tambah Kehadiran
+                </button>
               </div>
             </div>
+
+            {isLoadingAttendance || isLoadingSchedules ? (
+              <div className="flex justify-center py-12 text-rose-400">
+                <Loader2 className="w-5 h-5 animate-spin" />
+              </div>
+            ) : filteredAttendanceList.length === 0 ? (
+              <div className="bg-white rounded-3xl p-8 text-center text-slate-400 border border-rose-100/80 text-xs">
+                Belum ada sesi kalender atau catatan kehadiran untuk bulan{" "}
+                {selectedAttendanceMonth || "ini"}.
+              </div>
+            ) : (
+              <div className="bg-white border border-rose-100/80 rounded-3xl overflow-hidden shadow-2xs">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-rose-50/60 border-b border-rose-100 text-rose-950">
+                        <th className="py-3.5 px-4 font-bold">Tanggal & Jam</th>
+                        <th className="py-3.5 px-4 font-bold">Murid / Sesi</th>
+                        <th className="py-3.5 px-4 font-bold">Sumber</th>
+                        <th className="py-3.5 px-4 font-bold">Durasi</th>
+                        <th className="py-3.5 px-4 font-bold">Status</th>
+                        <th className="py-3.5 px-4 font-bold text-right">
+                          Aksi
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-rose-50">
+                      {filteredAttendanceList.map((rec) => (
+                        <tr
+                          key={rec.id}
+                          className="hover:bg-rose-50/20 transition"
+                        >
+                          <td className="py-3.5 px-4 text-slate-700 font-medium whitespace-nowrap">
+                            {rec.date}
+                            {rec.time ? ` • ${rec.time}` : ""}
+                          </td>
+                          <td className="py-3.5 px-4">
+                            <div className="font-bold text-slate-900">
+                              {rec.studentName}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {rec.serviceName}
+                            </div>
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                                rec.source === "calendar"
+                                  ? "bg-sky-50 text-sky-700"
+                                  : "bg-slate-100 text-slate-600"
+                              }`}
+                            >
+                              {rec.source === "calendar"
+                                ? "Google Calendar"
+                                : "Manual"}
+                            </span>
+                          </td>
+                          <td className="py-3.5 px-4 text-slate-600 whitespace-nowrap">
+                            {rec.durationMinutes} mnt
+                          </td>
+                          <td className="py-3.5 px-4 whitespace-nowrap">
+                            <select
+                              value={rec.status}
+                              onChange={(e) =>
+                                handleQuickStatusChange(
+                                  rec,
+                                  e.target.value as
+                                    | "completed"
+                                    | "rescheduled"
+                                    | "absent",
+                                )
+                              }
+                              className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase cursor-pointer focus:outline-none ${
+                                rec.status === "completed"
+                                  ? "bg-emerald-100 text-emerald-700"
+                                  : rec.status === "rescheduled"
+                                    ? "bg-amber-100 text-amber-700"
+                                    : "bg-red-100 text-red-700"
+                              }`}
+                            >
+                              <option value="completed">completed</option>
+                              <option value="rescheduled">rescheduled</option>
+                              <option value="absent">absent</option>
+                            </select>
+                          </td>
+                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                onClick={() => handleOpenEditAttendance(rec)}
+                                className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg hover:bg-rose-50 transition"
+                                title="Edit"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                onClick={() => handleDeleteAttendance(rec)}
+                                className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg hover:bg-rose-50 transition"
+                                title="Hapus"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1266,14 +1982,19 @@ export default function AdminDashboardPage() {
                           );
                           const maxLimit = getMaxSessionsForDate(dateObj);
                           const isHoliday = maxLimit === 0;
+                          const isSameDay = isSameDayBookingBlocked(
+                            dateObj,
+                            nowMs,
+                          );
 
                           const isSelected =
                             selectedDate.getFullYear() === currentYear &&
                             selectedDate.getMonth() === currentMonth &&
                             selectedDate.getDate() === dayNumber;
 
-                          const now = new Date();
+                          const now = nowMs !== null ? new Date(nowMs) : null;
                           const isToday =
+                            now !== null &&
                             now.getFullYear() === currentYear &&
                             now.getMonth() === currentMonth &&
                             now.getDate() === dayNumber;
@@ -1296,7 +2017,13 @@ export default function AdminDashboardPage() {
                               }`}
                             >
                               <span>{dayNumber}</span>
-                              {isHoliday ? (
+                              {isSameDay ? (
+                                <span
+                                  className={`text-[7px] font-bold uppercase leading-none mt-0.5 ${isSelected ? "text-amber-100" : "text-amber-600"}`}
+                                >
+                                  Hari H
+                                </span>
+                              ) : isHoliday ? (
                                 <span
                                   className={`text-[7px] font-bold uppercase leading-none mt-0.5 ${isSelected ? "text-white" : "text-slate-500"}`}
                                 >
@@ -1321,11 +2048,11 @@ export default function AdminDashboardPage() {
                         </div>
                         <div className="flex items-center gap-1.5">
                           <span className="w-2 h-2 bg-slate-300 rounded-full"></span>
-                          <span>Libur</span>
+                          <span>Libur (termasuk Sabtu default)</span>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          <span className="w-2 h-2 border border-rose-500 rounded-full"></span>
-                          <span>Hari Ini</span>
+                          <span className="w-2 h-2 bg-amber-500 rounded-full"></span>
+                          <span>Hari H (Wajib WA untuk murid)</span>
                         </div>
                       </div>
                     </div>
@@ -1351,6 +2078,32 @@ export default function AdminDashboardPage() {
                           <CalendarIcon className="w-5 h-5 text-rose-400" />
                         </div>
 
+                        {isSelectedDateSameDay && (
+                          <div className="mb-3 bg-amber-50 border border-amber-200 text-amber-900 text-xs p-3 rounded-lg space-y-2">
+                            <p className="font-semibold">
+                              Aturan Hari H (Calon Murid Wajib via WA)
+                            </p>
+                            <p className="text-[11px] text-amber-800 leading-relaxed">
+                              Calon murid tidak dapat memasang jadwal mandiri
+                              pada hari H meskipun masih ada slot kosong.
+                              Pengaturan/konsultasi hari H dialihkan ke
+                              WhatsApp.
+                            </p>
+                            <a
+                              href={buildWhatsAppBookingUrl(
+                                process.env.NEXT_PUBLIC_WA_NUMBER ||
+                                  "6281234567890",
+                                selectedDateStr,
+                              )}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 underline"
+                            >
+                              Link Konsultasi WA Hari H ({selectedDateStr})
+                            </a>
+                          </div>
+                        )}
+
                         {isSelectedDateHoliday ? (
                           <div className="mb-3 bg-red-50 border border-red-100 text-red-700 text-xs p-3 rounded-lg flex items-start gap-2">
                             <Ban className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
@@ -1358,11 +2111,12 @@ export default function AdminDashboardPage() {
                               <strong className="block font-semibold">
                                 Status: Libur / Tutup
                               </strong>
-                              {selectedDateOverride?.note && (
-                                <span className="text-[11px]">
-                                  {selectedDateOverride.note}
-                                </span>
-                              )}
+                              <span className="text-[11px]">
+                                {selectedDateOverride?.note ||
+                                  (selectedDate.getDay() === 6
+                                    ? "Sabtu default libur (klik Set Buka untuk membuka)"
+                                    : "Libur")}
+                              </span>
                             </div>
                           </div>
                         ) : (
@@ -1403,7 +2157,7 @@ export default function AdminDashboardPage() {
                       <div className="mt-5 pt-3 border-t border-rose-50 space-y-2.5">
                         <input
                           type="text"
-                          placeholder="Catatan (opsional, misal: Libur Nasional)"
+                          placeholder="Catatan (opsional, misal: Buka Sabtu)"
                           value={overrideNote}
                           onChange={(e) => setOverrideNote(e.target.value)}
                           className="w-full bg-rose-50/30 border border-rose-200 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-1 focus:ring-rose-500"
@@ -1452,7 +2206,8 @@ export default function AdminDashboardPage() {
                     )
                   </h3>
                   <p className="text-xs text-slate-500 mb-4">
-                    Daftar hari yang disetel libur khusus atau dibuka mengajar.
+                    Daftar hari yang disetel libur khusus atau dibuka mengajar
+                    (termasuk hari Sabtu yang dibuka manual).
                   </p>
 
                   {dateOverridesList.length === 0 ? (
@@ -1462,16 +2217,15 @@ export default function AdminDashboardPage() {
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                       {dateOverridesList.map((item) => {
-                        const dateObj = new Date(item.date);
-                        const formattedDateStr = dateObj.toLocaleDateString(
-                          "id-ID",
-                          {
-                            weekday: "short",
-                            day: "numeric",
-                            month: "short",
-                            year: "numeric",
-                          },
-                        );
+                        const dateObj = parseLocalDateTime(item.date);
+                        const formattedDateStr = dateObj
+                          ? dateObj.toLocaleDateString("id-ID", {
+                              weekday: "short",
+                              day: "numeric",
+                              month: "short",
+                              year: "numeric",
+                            })
+                          : item.date;
 
                         return (
                           <div
@@ -1959,6 +2713,184 @@ export default function AdminDashboardPage() {
           </div>
         )}
       </main>
+
+      {/* MODAL FORM KEHADIRAN */}
+      {isAttendanceModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-2xs flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 relative shadow-xl border border-rose-100">
+            <button
+              onClick={() => setIsAttendanceModalOpen(false)}
+              className="absolute top-5 right-5 text-slate-400 hover:text-slate-900"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <h3
+              className={`${playfair.className} text-xl font-bold text-slate-900 mb-5`}
+            >
+              {editingAttendanceId || editingCalendarEventId
+                ? "Edit Catatan Kehadiran"
+                : "Tambah Catatan Kehadiran"}
+            </h3>
+
+            <form
+              onSubmit={handleSaveAttendance}
+              className="space-y-3.5 text-xs"
+            >
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Nama Murid / Sesi
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Contoh: Nadia"
+                  value={attendanceForm.studentName}
+                  onChange={(e) =>
+                    setAttendanceForm({
+                      ...attendanceForm,
+                      studentName: e.target.value,
+                    })
+                  }
+                  className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Program / Kelas
+                </label>
+                <input
+                  type="text"
+                  required
+                  list="service-options-list"
+                  placeholder="Contoh: Private Conversation"
+                  value={attendanceForm.serviceName}
+                  onChange={(e) =>
+                    setAttendanceForm({
+                      ...attendanceForm,
+                      serviceName: e.target.value,
+                    })
+                  }
+                  className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                />
+                <datalist id="service-options-list">
+                  {services.map((srv) => (
+                    <option key={srv.id} value={srv.name} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Tanggal
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={attendanceForm.date}
+                    onChange={(e) =>
+                      setAttendanceForm({
+                        ...attendanceForm,
+                        date: e.target.value,
+                      })
+                    }
+                    className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Jam Mulai
+                  </label>
+                  <input
+                    type="time"
+                    value={attendanceForm.time}
+                    onChange={(e) =>
+                      setAttendanceForm({
+                        ...attendanceForm,
+                        time: e.target.value,
+                      })
+                    }
+                    className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Durasi (Menit)
+                  </label>
+                  <input
+                    type="number"
+                    min="15"
+                    step="15"
+                    required
+                    value={attendanceForm.durationMinutes}
+                    onChange={(e) =>
+                      setAttendanceForm({
+                        ...attendanceForm,
+                        durationMinutes: e.target.value,
+                      })
+                    }
+                    className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Status Sesi
+                  </label>
+                  <select
+                    value={attendanceForm.status}
+                    onChange={(e) =>
+                      setAttendanceForm({
+                        ...attendanceForm,
+                        status: e.target.value as
+                          | "completed"
+                          | "rescheduled"
+                          | "absent",
+                      })
+                    }
+                    className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500 font-medium"
+                  >
+                    <option value="completed">Completed</option>
+                    <option value="rescheduled">Rescheduled</option>
+                    <option value="absent">Absent</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Catatan (Opsional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Materi yang dibahas atau catatan kehadiran"
+                  value={attendanceForm.notes}
+                  onChange={(e) =>
+                    setAttendanceForm({
+                      ...attendanceForm,
+                      notes: e.target.value,
+                    })
+                  }
+                  className="w-full bg-rose-50/30 border border-rose-200 rounded-xl px-3 py-2.5 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full bg-rose-500 text-white font-semibold py-3 rounded-xl hover:bg-rose-600 transition shadow-2xs mt-2 text-xs"
+              >
+                Simpan Kehadiran
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* MODAL FORM PROGRAM */}
       {isServiceModalOpen && (
