@@ -1244,8 +1244,11 @@ export default function Home() {
                       Ketentuan Harga & Transport:
                     </strong>
                     <p>
-                      Harga OFFLINE bisa berubah sewaktu-waktu tergantung
-                      kebutuhan dan belum termasuk biaya transport.
+                      Harga OFFLINE dapat berubah sewaktu-waktu tergantung
+                      kebutuhan dan belum termasuk biaya transport. Ingin
+                      membuat kelas grup (belajar bareng teman/saudara)? Silakan
+                      konsultasi via WhatsApp dengan tutor, biaya tetap dihitung
+                      per orang (dengan penawaran khusus untuk area tertentu).
                     </p>
                   </div>
                 </div>
